@@ -16,10 +16,10 @@ button{background:linear-gradient(135deg,var(--crimson),var(--crimson2));color:#
 button.ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
 button:hover{filter:brightness(1.12)}
 .toggle{display:flex;gap:8px;align-items:center;color:var(--muted);cursor:pointer}
-.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:18px;margin-top:16px;text-align:center}
+.summary{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;padding:18px;margin-top:16px;text-align:center}
 .summary span{display:block;font-size:2rem;font-weight:800}
 .summary small{color:var(--muted);text-transform:uppercase;letter-spacing:.12em}
-.summary .up span{color:var(--up)} .summary .down span{color:var(--down)}
+.summary .up span{color:var(--up)} .summary .down span{color:var(--down)} .summary .reachable span{color:var(--unknown)}
 .notice{padding:14px 18px;margin-top:16px;color:var(--muted);line-height:1.55}
 .notice code{color:#ffd6de}
 .add-form{display:flex;gap:10px;padding:16px;margin-top:16px;flex-wrap:wrap;align-items:center}
@@ -30,7 +30,7 @@ input{flex:1;min-width:200px;background:rgba(0,0,0,.45);border:1px solid var(--b
 .card-head{display:flex;gap:10px;align-items:flex-start}
 .card-head h3{margin:0}.card-head a{color:var(--muted);font-size:.85rem;word-break:break-all}
 .dot{width:12px;height:12px;border-radius:50%;margin-top:6px;background:var(--unknown);box-shadow:0 0 12px currentColor;flex:none}
-.status-up .dot{background:var(--up);color:var(--up)} .status-down .dot{background:var(--down);color:var(--down)}
+.status-up .dot{background:var(--up);color:var(--up)} .status-down .dot{background:var(--down);color:var(--down)} .status-reachable .dot{background:var(--unknown);color:var(--unknown)}
 .badge{margin-left:auto;text-transform:uppercase;font-size:.7rem;letter-spacing:.1em;border:1px solid var(--border);padding:4px 8px;border-radius:999px;color:var(--muted)}
 .spark{width:100%;height:44px;margin:14px 0}.spark polyline{stroke:var(--crimson2)}
 .status-up .spark polyline{stroke:var(--up)}

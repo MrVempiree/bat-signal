@@ -26,14 +26,19 @@
   <section class="summary glass" aria-label="Summary">
     <div><span id="stat-total">0</span><small>Targets</small></div>
     <div class="up"><span id="stat-up">0</span><small>Up</small></div>
+    <div class="reachable"><span id="stat-reachable">0</span><small>Reachable*</small></div>
     <div class="down"><span id="stat-down">0</span><small>Down</small></div>
     <div><span id="stat-avg">—</span><small>Avg response</small></div>
   </section>
 
   <p class="notice glass">
-    Browser CORS limits apply: live checks use <code>fetch(..., { mode: "no-cors" })</code>, so this is a
-    reachability &amp; latency signal — an opaque response counts as reachable — not a full HTTP status check.
-    Use Demo Mode for simulated up/down/latency data with no network calls.
+    Browser CORS limits apply: a live check first tries a normal fetch, so targets that allow CORS
+    report their real HTTP status (a readable HTTP 500 counts as <strong>down</strong>). When the
+    target blocks CORS, the check falls back to <code>fetch(..., { mode: "no-cors" })</code> and the
+    result is labelled <strong>reachable</strong> — something answered, but the status is unknown,
+    <em>not</em> "up". Only a rejected fetch counts as down. Uptime % counts confirmed-up vs
+    confirmed-down checks only; reachable checks are excluded. For authoritative status monitoring,
+    use a server-side prober. Use Demo Mode for simulated up/down/latency data with no network calls.
   </p>
 
   <form id="add-form" class="glass add-form">

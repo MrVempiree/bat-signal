@@ -8,6 +8,7 @@ import {
   sparklinePoints,
   addHistoryPoint,
   probeTarget,
+  classifyProbeResponse,
   simulateProbe,
   applyProbeResult,
   createTarget,
@@ -36,15 +37,27 @@ test("computeUptime calculates percentage and handles empty history", () => {
   assert.equal(computeUptime([{ ok: true }]), 100);
 });
 
+test("computeUptime ignores reachable checks (status unknown)", () => {
+  // One confirmed up, one reachable: uptime is 100% of the *decisive* checks.
+  assert.equal(computeUptime([{ ok: true, status: "up" }, { ok: false, status: "reachable" }]), 100);
+  // Reachable only: no decisive evidence, so no percentage at all.
+  assert.equal(computeUptime([{ ok: false, status: "reachable" }]), null);
+  assert.equal(
+    computeUptime([{ ok: true, status: "up" }, { ok: false, status: "down" }, { ok: false, status: "reachable" }]),
+    50,
+  );
+});
+
 test("summarize aggregates counts and average response", () => {
   const s = summarize([
     { lastStatus: "up", lastMs: 100 },
     { lastStatus: "up", lastMs: 300 },
+    { lastStatus: "reachable", lastMs: 200 },
     { lastStatus: "down", lastMs: 900 },
     { lastStatus: "unknown", lastMs: null },
   ]);
-  assert.deepEqual(s, { total: 4, up: 2, down: 1, unknown: 1, avgResponseMs: 433 });
-  assert.deepEqual(summarize([]), { total: 0, up: 0, down: 0, unknown: 0, avgResponseMs: null });
+  assert.deepEqual(s, { total: 5, up: 2, reachable: 1, down: 1, unknown: 1, avgResponseMs: 375 });
+  assert.deepEqual(summarize([]), { total: 0, up: 0, reachable: 0, down: 0, unknown: 0, avgResponseMs: null });
 });
 
 test("sparklinePoints generates polyline points within bounds", () => {
@@ -70,15 +83,47 @@ test("addHistoryPoint caps history at the limit", () => {
   assert.equal(addHistoryPoint([1, 2], 3, 2).join(","), "2,3");
 });
 
-test("probeTarget counts opaque no-cors response as up (mocked fetch)", async () => {
+test("classifyProbeResponse distinguishes up, reachable and down", () => {
+  assert.deepEqual(classifyProbeResponse({ type: "basic", status: 200, ok: true }), { status: "up", ok: true, error: null });
+  assert.deepEqual(classifyProbeResponse({ type: "basic", status: 204, ok: true }), { status: "up", ok: true, error: null });
+  // A readable HTTP 500 is down — this is the case the old probe got wrong.
+  assert.deepEqual(classifyProbeResponse({ type: "basic", status: 500, ok: false }), { status: "down", ok: false, error: "HTTP 500" });
+  assert.deepEqual(classifyProbeResponse({ type: "basic", status: 404, ok: false }), { status: "down", ok: false, error: "HTTP 404" });
+  // Opaque: reachable, explicitly not up.
+  assert.deepEqual(classifyProbeResponse({ type: "opaque" }), { status: "reachable", ok: false, error: null });
+  assert.deepEqual(classifyProbeResponse(null), { status: "down", ok: false, error: "no response" });
+});
+
+test("probeTarget counts a readable 2xx as up (mocked fetch)", async () => {
   let calls = 0;
-  const fetchFn = async (url, opts) => { calls++; assert.equal(opts.mode, "no-cors"); return { type: "opaque" }; };
+  const fetchFn = async (url, opts) => { calls++; assert.equal(opts.mode, undefined); return { type: "basic", status: 200, ok: true }; };
   let t = 1000;
   const r = await probeTarget("https://example.com", { fetchFn, nowFn: () => (t += 120) });
   assert.equal(calls, 1);
   assert.equal(r.ok, true);
   assert.equal(r.status, "up");
   assert.equal(r.ms, 120);
+});
+
+test("probeTarget counts a readable HTTP 500 as down, not up", async () => {
+  const fetchFn = async () => ({ type: "basic", status: 500, ok: false });
+  const r = await probeTarget("https://example.com", { fetchFn, nowFn: () => 0 });
+  assert.equal(r.ok, false);
+  assert.equal(r.status, "down");
+  assert.equal(r.error, "HTTP 500");
+});
+
+test("probeTarget reports reachable when CORS blocks the first fetch but no-cors answers", async () => {
+  const seen = [];
+  const fetchFn = async (url, opts) => {
+    seen.push(opts.mode);
+    if (opts.mode === "no-cors") return { type: "opaque" };
+    throw new TypeError("Failed to fetch");
+  };
+  const r = await probeTarget("https://example.com", { fetchFn, nowFn: () => 0 });
+  assert.deepEqual(seen, [undefined, "no-cors"]);
+  assert.equal(r.ok, false);
+  assert.equal(r.status, "reachable");
 });
 
 test("probeTarget reports down when fetch rejects", async () => {
@@ -94,10 +139,17 @@ test("simulateProbe is deterministic with injected random", () => {
 
 test("applyProbeResult updates target status and history", () => {
   const t0 = createTarget("HQ", "https://example.com", "fixed-id");
-  const t1 = applyProbeResult(t0, { ok: true, ms: 42 }, 1234);
+  const t1 = applyProbeResult(t0, { ok: true, ms: 42, status: "up" }, 1234);
   assert.equal(t1.lastStatus, "up");
   assert.equal(t1.lastMs, 42);
   assert.equal(t1.lastChecked, 1234);
   assert.equal(t1.history.length, 1);
+  assert.equal(t1.history[0].status, "up");
   assert.equal(t0.history.length, 0); // original untouched
+
+  // A reachable result is stored as reachable, never as up.
+  const t2 = applyProbeResult(t1, { ok: false, ms: 90, status: "reachable" }, 2000);
+  assert.equal(t2.lastStatus, "reachable");
+  assert.equal(t2.history[1].status, "reachable");
+  assert.equal(computeUptime(t2.history), 100); // reachable excluded from uptime
 });

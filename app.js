@@ -43,18 +43,30 @@ export function addHistoryPoint(history, point, cap = HISTORY_CAP) {
 
 export function computeUptime(history) {
   if (!Array.isArray(history) || history.length === 0) return null;
-  const up = history.filter((p) => p && p.ok === true).length;
-  return Math.round((up / history.length) * 1000) / 10;
+  // Only decisive points count: confirmed-up ("up") and confirmed-down
+  // ("down"). "reachable" points prove the server answered but say nothing
+  // about its health, so they are excluded — counting them either way
+  // would invent uptime. Legacy points without a status fall back to `ok`.
+  const decisive = history.filter((p) => {
+    if (!p || typeof p !== "object") return false;
+    if (typeof p.status === "string") return p.status === "up" || p.status === "down";
+    return typeof p.ok === "boolean";
+  });
+  if (decisive.length === 0) return null;
+  const up = decisive.filter((p) => (p.status ? p.status === "up" : p.ok === true)).length;
+  return Math.round((up / decisive.length) * 1000) / 10;
 }
 
 export function summarize(targets) {
   const list = Array.isArray(targets) ? targets : [];
   let up = 0;
+  let reachable = 0;
   let down = 0;
   let unknown = 0;
   const times = [];
   for (const t of list) {
     if (t.lastStatus === "up") up += 1;
+    else if (t.lastStatus === "reachable") reachable += 1;
     else if (t.lastStatus === "down") down += 1;
     else unknown += 1;
     if (typeof t.lastMs === "number" && Number.isFinite(t.lastMs)) times.push(t.lastMs);
@@ -62,7 +74,7 @@ export function summarize(targets) {
   const avgResponseMs = times.length
     ? Math.round(times.reduce((a, b) => a + b, 0) / times.length)
     : null;
-  return { total: list.length, up, down, unknown, avgResponseMs };
+  return { total: list.length, up, reachable, down, unknown, avgResponseMs };
 }
 
 export function sparklinePoints(history, width = 120, height = 32) {
@@ -71,14 +83,17 @@ export function sparklinePoints(history, width = 120, height = 32) {
   const usableH = Math.max(1, height - pad * 2);
   const values = history.map((p) => (p && typeof p.ms === "number" ? p.ms : 0));
   const maxMs = Math.max(...values, 1);
+  // A point plots at its latency height when it is confirmed-up or
+  // reachable (the latency is real in both cases); a down point drops low.
+  const plotsHigh = (p) => p && (p.ok === true || p.status === "reachable");
   if (history.length === 1) {
-    const y = history[0].ok ? pad + usableH - (values[0] / maxMs) * usableH : height - pad;
+    const y = plotsHigh(history[0]) ? pad + usableH - (values[0] / maxMs) * usableH : height - pad;
     return `0,${round2(y)} ${width},${round2(y)}`;
   }
   return history
     .map((p, i) => {
       const x = (i / (history.length - 1)) * width;
-      const y = p && p.ok ? pad + usableH - ((p.ms || 0) / maxMs) * usableH : height - pad;
+      const y = plotsHigh(p) ? pad + usableH - ((p.ms || 0) / maxMs) * usableH : height - pad;
       return `${round2(x)},${round2(y)}`;
     })
     .join(" ");
@@ -86,6 +101,35 @@ export function sparklinePoints(history, width = 120, height = 32) {
 
 function round2(n) {
   return Math.round(n * 100) / 100;
+}
+
+/**
+ * Classify one fetch response into an honest verdict.
+ *
+ * - readable 2xx            -> "up"        (confirmed healthy; ok: true)
+ * - readable non-2xx        -> "down"      (the server answered with an
+ *   error status, e.g. HTTP 500; ok: false, error names the status)
+ * - opaque (no-cors)        -> "reachable" (something answered, but the
+ *   browser cannot read the status — health is unknown, not "up")
+ * - anything else / no data -> "down"
+ *
+ * "reachable" is deliberately not ok: the old code counted every opaque
+ * response as up, so an HTTP 500 looked healthy. Reachable means only
+ * "the network path works".
+ */
+export function classifyProbeResponse(response) {
+  if (!response || typeof response !== "object") {
+    return { status: "down", ok: false, error: "no response" };
+  }
+  if (response.type === "opaque") {
+    return { status: "reachable", ok: false, error: null };
+  }
+  const status = Number(response.status);
+  if (Number.isFinite(status) && status !== 0) {
+    if (status >= 200 && status < 300) return { status: "up", ok: true, error: null };
+    return { status: "down", ok: false, error: `HTTP ${status}` };
+  }
+  return { status: "reachable", ok: false, error: null };
 }
 
 export function simulateProbe(random = Math.random) {
@@ -99,24 +143,39 @@ export async function probeTarget(url, { fetchFn, nowFn } = {}) {
   const now = nowFn || (() => Date.now());
   if (!doFetch) return { ok: false, ms: null, status: "down", error: "fetch unavailable" };
   const start = now();
+  const elapsed = () => Math.max(0, Math.round(now() - start));
+  // First try a normal fetch: when the target allows CORS the browser can
+  // read the real HTTP status, so a 500 is correctly reported as down.
   try {
-    // no-cors: opaque response counts as reachable; we cannot read HTTP status.
-    await doFetch(url, { mode: "no-cors", cache: "no-store" });
-    const ms = Math.max(0, Math.round(now() - start));
-    return { ok: true, ms, status: "up" };
-  } catch (err) {
-    const ms = Math.max(0, Math.round(now() - start));
-    return { ok: false, ms, status: "down", error: String(err && err.message ? err.message : err) };
+    const response = await doFetch(url, { cache: "no-store" });
+    const verdict = classifyProbeResponse(response);
+    return {
+      ok: verdict.ok,
+      ms: elapsed(),
+      status: verdict.status,
+      ...(verdict.error ? { error: verdict.error } : {}),
+    };
+  } catch {
+    // A rejected fetch may be a CORS block rather than a dead server, so
+    // retry opaque: if *that* answers, the target is reachable (status
+    // unknown); if it also rejects, the target is down.
+    try {
+      await doFetch(url, { mode: "no-cors", cache: "no-store" });
+      return { ok: false, ms: elapsed(), status: "reachable" };
+    } catch (err) {
+      return { ok: false, ms: elapsed(), status: "down", error: String(err && err.message ? err.message : err) };
+    }
   }
 }
 
 export function applyProbeResult(target, result, timestamp) {
   const t = timestamp ?? Date.now();
-  const point = { t, ok: !!result.ok, ms: typeof result.ms === "number" ? result.ms : null };
+  const status = typeof result.status === "string" ? result.status : result.ok ? "up" : "down";
+  const point = { t, ok: !!result.ok, ms: typeof result.ms === "number" ? result.ms : null, status };
   return {
     ...target,
     history: addHistoryPoint(target.history, point),
-    lastStatus: result.ok ? "up" : "down",
+    lastStatus: status,
     lastChecked: t,
     lastMs: point.ms,
   };
@@ -181,6 +240,7 @@ if (typeof document !== "undefined") {
     const s = summarize(targets);
     $("#stat-total").textContent = s.total;
     $("#stat-up").textContent = s.up;
+    $("#stat-reachable").textContent = s.reachable;
     $("#stat-down").textContent = s.down;
     $("#stat-avg").textContent = s.avgResponseMs === null ? "—" : `${s.avgResponseMs} ms`;
     $("#demo-toggle").checked = demoMode;
