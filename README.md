@@ -19,7 +19,7 @@ Open `index.html` in a browser (or serve the folder with any static file server,
 
 ## How it works
 
-Targets and their history are stored in `localStorage`. Live checks first try a normal `fetch`, so a target that allows CORS reports its real HTTP status. When the target blocks CORS, the check falls back to `fetch` with `mode: "no-cors"` and the result is labelled **reachable**, not up.
+Targets and their history are stored in `localStorage`. Live checks first try a normal `fetch`, so a target that allows CORS reports its real HTTP status. When the target blocks CORS, the check falls back to `fetch` with `mode: "no-cors"` and the result is labelled **reachable**, not up. Each probe attempt has a 10-second timeout (`PROBE_TIMEOUT_MS` in `app.js`): a hung target reports **down** instead of hanging "Check now" forever. A readable response with no HTTP status (status 0) is also **down** — nothing answered with a status to read.
 
 **Probe verdicts — labelled honestly, never conflated:**
 

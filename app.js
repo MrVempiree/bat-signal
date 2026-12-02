@@ -4,6 +4,8 @@
 export const HISTORY_CAP = 50;
 export const STORAGE_KEY = "bat-signal-targets-v1";
 export const DEMO_KEY = "bat-signal-demo-v1";
+// Default probe timeout: a hung fetch used to hang "Check now" forever.
+export const PROBE_TIMEOUT_MS = 10000;
 
 // ---------- Pure logic ----------
 
@@ -85,7 +87,13 @@ export function sparklinePoints(history, width = 120, height = 32) {
   const maxMs = Math.max(...values, 1);
   // A point plots at its latency height when it is confirmed-up or
   // reachable (the latency is real in both cases); a down point drops low.
-  const plotsHigh = (p) => p && (p.ok === true || p.status === "reachable");
+  // The status string wins when present: legacy points stored with
+  // status "up" but no ok flag used to plot low, hiding healthy history.
+  const plotsHigh = (p) => {
+    if (!p) return false;
+    if (typeof p.status === "string") return p.status === "up" || p.status === "reachable";
+    return p.ok === true;
+  };
   if (history.length === 1) {
     const y = plotsHigh(history[0]) ? pad + usableH - (values[0] / maxMs) * usableH : height - pad;
     return `0,${round2(y)} ${width},${round2(y)}`;
@@ -129,7 +137,10 @@ export function classifyProbeResponse(response) {
     if (status >= 200 && status < 300) return { status: "up", ok: true, error: null };
     return { status: "down", ok: false, error: `HTTP ${status}` };
   }
-  return { status: "reachable", ok: false, error: null };
+  // A readable (non-opaque) response with status 0 carries no HTTP status
+  // — e.g. the request failed at the network layer. That is down, not
+  // "reachable": nothing answered with a status to read.
+  return { status: "down", ok: false, error: "no HTTP status" };
 }
 
 export function simulateProbe(random = Math.random) {
@@ -138,16 +149,43 @@ export function simulateProbe(random = Math.random) {
   return { ok, ms, status: ok ? "up" : "down" };
 }
 
-export async function probeTarget(url, { fetchFn, nowFn } = {}) {
+export async function probeTarget(url, { fetchFn, nowFn, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const doFetch = fetchFn || (typeof fetch !== "undefined" ? fetch : null);
   const now = nowFn || (() => Date.now());
   if (!doFetch) return { ok: false, ms: null, status: "down", error: "fetch unavailable" };
   const start = now();
   const elapsed = () => Math.max(0, Math.round(now() - start));
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : PROBE_TIMEOUT_MS;
+
+  // Race each fetch against a timer: probeTarget used to have no
+  // AbortController, so a hung fetch hung "Check now" forever. The timer
+  // aborts the request *and* rejects the race, so even a fetch that
+  // ignores the abort signal still resolves as a timeout instead of
+  // hanging. `timeoutMs` is injectable so tests can use a short timeout.
+  async function fetchWithTimeout(fetchUrl, options) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timer = null;
+    const timeoutError = new Error(`probe timed out after ${timeout}ms`);
+    timeoutError.name = "ProbeTimeoutError";
+    try {
+      return await Promise.race([
+        doFetch(fetchUrl, { ...options, ...(controller ? { signal: controller.signal } : {}) }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller?.abort();
+            reject(timeoutError);
+          }, timeout);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   // First try a normal fetch: when the target allows CORS the browser can
   // read the real HTTP status, so a 500 is correctly reported as down.
   try {
-    const response = await doFetch(url, { cache: "no-store" });
+    const response = await fetchWithTimeout(url, { cache: "no-store" });
     const verdict = classifyProbeResponse(response);
     return {
       ok: verdict.ok,
@@ -155,15 +193,23 @@ export async function probeTarget(url, { fetchFn, nowFn } = {}) {
       status: verdict.status,
       ...(verdict.error ? { error: verdict.error } : {}),
     };
-  } catch {
+  } catch (err) {
+    // A timeout is a definitive non-answer: do not spend a second timeout
+    // on the opaque retry.
+    if (err && err.name === "ProbeTimeoutError") {
+      return { ok: false, ms: elapsed(), status: "down", error: err.message };
+    }
     // A rejected fetch may be a CORS block rather than a dead server, so
     // retry opaque: if *that* answers, the target is reachable (status
     // unknown); if it also rejects, the target is down.
     try {
-      await doFetch(url, { mode: "no-cors", cache: "no-store" });
+      await fetchWithTimeout(url, { mode: "no-cors", cache: "no-store" });
       return { ok: false, ms: elapsed(), status: "reachable" };
-    } catch (err) {
-      return { ok: false, ms: elapsed(), status: "down", error: String(err && err.message ? err.message : err) };
+    } catch (err2) {
+      if (err2 && err2.name === "ProbeTimeoutError") {
+        return { ok: false, ms: elapsed(), status: "down", error: err2.message };
+      }
+      return { ok: false, ms: elapsed(), status: "down", error: String(err2 && err2.message ? err2.message : err2) };
     }
   }
 }

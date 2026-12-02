@@ -74,6 +74,25 @@ test("sparklinePoints generates polyline points within bounds", () => {
   assert.equal(sparklinePoints([{ ok: true, ms: 50 }], 120, 32).split(" ").length, 2);
 });
 
+test("sparklinePoints plots legacy status 'up' points high, not low", () => {
+  // Regression: plotsHigh only checked p.ok, so history points stored
+  // with status "up" (and no ok flag) plotted at the bottom, as if down.
+  const pts = sparklinePoints(
+    [{ status: "up", ms: 100 }, { status: "up", ms: 200 }],
+    120, 32,
+  );
+  const pairs = pts.split(" ").map((p) => p.split(",").map(Number));
+  assert.equal(pairs.length, 2);
+  // Latency heights: y = 2 + 28 - (ms/200)*28 → 16 and 2. The old code
+  // plotted both at the bottom (y = 30).
+  assert.equal(pairs[0][1], 16);
+  assert.equal(pairs[1][1], 2);
+  // Legacy "down" still plots low, and ok-only points still plot high.
+  const down = sparklinePoints([{ status: "down", ms: 100 }], 120, 32);
+  assert.equal(down.split(" ")[0].split(",")[1], "30");
+  const okOnly = sparklinePoints([{ ok: true, ms: 100 }], 120, 32);
+  assert.ok(Number(okOnly.split(" ")[0].split(",")[1]) < 30);
+});
 test("addHistoryPoint caps history at the limit", () => {
   let h = [];
   for (let i = 0; i < 60; i++) h = addHistoryPoint(h, { t: i, ok: true, ms: i });
@@ -91,6 +110,11 @@ test("classifyProbeResponse distinguishes up, reachable and down", () => {
   assert.deepEqual(classifyProbeResponse({ type: "basic", status: 404, ok: false }), { status: "down", ok: false, error: "HTTP 404" });
   // Opaque: reachable, explicitly not up.
   assert.deepEqual(classifyProbeResponse({ type: "opaque" }), { status: "reachable", ok: false, error: null });
+  // Opaque with status 0 stays reachable (nothing readable to grade).
+  assert.deepEqual(classifyProbeResponse({ type: "opaque", status: 0 }), { status: "reachable", ok: false, error: null });
+  // Non-opaque status 0 carries no HTTP status: down, not "reachable".
+  assert.deepEqual(classifyProbeResponse({ type: "basic", status: 0 }), { status: "down", ok: false, error: "no HTTP status" });
+  assert.deepEqual(classifyProbeResponse({ type: "basic" }), { status: "down", ok: false, error: "no HTTP status" });
   assert.deepEqual(classifyProbeResponse(null), { status: "down", ok: false, error: "no response" });
 });
 
@@ -130,6 +154,38 @@ test("probeTarget reports down when fetch rejects", async () => {
   const r = await probeTarget("https://example.com", { fetchFn: async () => { throw new Error("boom"); }, nowFn: () => 0 });
   assert.equal(r.ok, false);
   assert.equal(r.status, "down");
+});
+
+test("probeTarget times out instead of hanging forever on a hung fetch", async () => {
+  // Regression: probeTarget had no AbortController, so a hung fetch hung
+  // "Check now" forever. The fetch below never resolves and ignores the
+  // abort signal — the timeout race must still resolve it as down.
+  let seenSignal = null;
+  const fetchFn = (_url, opts) => {
+    seenSignal = opts.signal;
+    return new Promise(() => {}); // never resolves
+  };
+  const started = Date.now();
+  const r = await probeTarget("https://example.com", { fetchFn, nowFn: () => 0, timeoutMs: 50 });
+  const tookMs = Date.now() - started;
+  assert.equal(r.ok, false);
+  assert.equal(r.status, "down");
+  assert.match(r.error, /timed out after 50ms/);
+  assert.ok(tookMs < 5000, `probe took ${tookMs}ms — timeout did not fire`);
+  assert.ok(seenSignal instanceof AbortSignal, "fetch receives an abort signal");
+  assert.equal(seenSignal.aborted, true, "the hung request is aborted on timeout");
+});
+
+test("probeTarget passes the abort signal through on a normal fetch", async () => {
+  let seenSignal = null;
+  const fetchFn = async (_url, opts) => {
+    seenSignal = opts.signal;
+    return { type: "basic", status: 200, ok: true };
+  };
+  const r = await probeTarget("https://example.com", { fetchFn, nowFn: () => 0, timeoutMs: 5000 });
+  assert.equal(r.status, "up");
+  assert.ok(seenSignal instanceof AbortSignal);
+  assert.equal(seenSignal.aborted, false, "a fast fetch is not aborted");
 });
 
 test("simulateProbe is deterministic with injected random", () => {
